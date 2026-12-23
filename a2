@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Apple IIe assembly workbench. Run './a2 COMMAND -h' for the options."""
+import argparse, os, shutil, subprocess, sys, unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from a2 import Apple2, A2Error, assemble, HERE, BUILD, CLOCK
+
+AC_JAR = Path(os.environ.get("AC_JAR", Path.home() / "Downloads/AppleCommander-ac-15.2.jar"))
+ADTPRO = Path(os.environ.get("ADTPRO", Path.home() / "Downloads/ADTPro-2.1.0"))
+PRODOS = Path(os.environ.get("A2_PRODOS", HERE / "disks/prodos.dsk"))
+
+
+def machine(o):
+    m = Apple2.program(o.source, o.org, o.cpu, o.rom)
+    for b in o.breakpoint or []:
+        m.breakpoint(int(b[1:], 16) if b.startswith("$") else b)
+    if o.keys:
+        m.type(o.keys)
+    return m
+
+
+def box(m):
+    w = len(m.lines()[0])
+    print("+" + "-" * w + "+")
+    for line in m.lines():
+        print("|" + line + "|")
+    print("+" + "-" * w + "+")
+
+
+def cmd_run(o):
+    m = machine(o)
+    m.run(o.seconds * CLOCK)
+    if m.s.text or m.s.mixed:
+        box(m)
+    else:
+        print("(graphics mode: use --png FILE or './a2 window')")
+    print(f"{m.why()}\n{m.regs()}  loaded ${m.load_addr:04X}-${m.load_addr + m.size - 1:04X}")
+    sent = m.serial_out()
+    if sent:
+        print(f"serial: {len(sent)} bytes: {sent[:32].hex(' ')}{' ...' if len(sent) > 32 else ''}")
+    if m.s.tx_overruns:
+        print(f"warning: {m.s.tx_overruns} serial bytes were written before the card was ready")
+    if o.trace or m.crashed:
+        print("last instructions:\n" + m.trace(o.trace or 12))
+    if o.png:
+        m.screenshot(o.png)
+        print(f"wrote {o.png}")
+    return 1 if m.crashed else 0
+
+
+def cmd_window(o):
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+    import pygame
+    from window import show
+    return show(pygame, lambda: machine(o), Path(o.source), o.frames)
+
+
+def cmd_test(o):
+    pats = o.files or sorted(str(p) for p in (HERE / "tests").glob("test_*.py"))
+    suite = unittest.TestSuite()
+    for p in pats:
+        p = Path(p).resolve()
+        sys.path.insert(0, str(p.parent))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(p.stem))
+    return 0 if unittest.TextTestRunner(verbosity=1 + o.verbose).run(suite).wasSuccessful() else 1
+
+
+def ac(*args, data=None):
+    if not AC_JAR.exists():
+        raise A2Error(f"AppleCommander not found at {AC_JAR} (set AC_JAR)")
+    r = subprocess.run(["java", "-jar", str(AC_JAR), *map(str, args)], input=data, capture_output=True)
+    if r.returncode:
+        raise A2Error("AppleCommander: " + (r.stderr or r.stdout).decode(errors="replace").strip())
+    return r.stdout.decode(errors="replace")
+
+
+def make_disk(o):
+    """A bootable ProDOS disk holding the program, which also starts it at boot."""
+    if not PRODOS.exists():
+        raise A2Error(f"no ProDOS boot image at {PRODOS} (see README.md)")
+    addr, code, _ = assemble(o.source, o.org, o.cpu)
+    name = "".join(c for c in Path(o.source).stem.upper() if c.isalnum())[:15]
+    if not name or not name[0].isalpha():
+        name = ("P" + name)[:15]
+    BUILD.mkdir(exist_ok=True)
+    blank = BUILD / "boot-template.po"
+    if not blank.exists() or blank.stat().st_mtime < PRODOS.stat().st_mtime:
+        tmp = BUILD / "boot-template.tmp.po"
+        tmp.unlink(missing_ok=True)
+        keep = ("PRODOS", "BASIC.SYSTEM")
+        parts = [BUILD / f"{f}.sys" for f in keep]
+        with ThreadPoolExecutor(3) as pool:          # each step starts a JVM, so overlap them
+            jobs = [pool.submit(ac, "-g", PRODOS, f, out) for f, out in zip(keep, parts)]
+            jobs.append(pool.submit(ac, "-pro140", tmp, "A2DEV"))
+            for j in jobs:
+                j.result()
+        for f, out in zip(keep, parts):
+            ac("-p", tmp, f, "SYS", "0x2000", data=out.read_bytes())
+        # Copy boot blocks 0-1: our image is in block order, the source is in DOS sector order
+        src, img = PRODOS.read_bytes(), bytearray(tmp.read_bytes())
+        if len(src) != 143360 or src[0xB04] >> 4 != 0xF or img[0x404] >> 4 != 0xF:
+            raise A2Error(f"{PRODOS} is not a 140K DOS-order (.dsk) ProDOS image")
+        img[:1024] = b"".join(src[sec * 256:sec * 256 + 256] for sec in (0, 14, 13, 12))
+        tmp.write_bytes(img)
+        tmp.replace(blank)
+    disk = BUILD / f"{name}.PO"
+    tmp = BUILD / f"{name}.tmp.po"
+    shutil.copyfile(blank, tmp)
+    for f in (name,) if o.no_autorun or name == "STARTUP" else (name, "STARTUP"):
+        ac("-p", tmp, f, "BIN", f"0x{addr:04X}", data=code)
+    tmp.replace(disk)
+    print(f"{disk}: {name}, {len(code)} bytes at ${addr:04X}")
+    return disk
+
+
+def cmd_disk(o):
+    disk = make_disk(o)
+    if o.adt:
+        folder = ADTPRO / "disks"
+        if not folder.is_dir():
+            raise A2Error(f"ADTPro not found at {ADTPRO} (set ADTPRO)")
+        out = folder / f"DEV.{disk.name}"
+        shutil.copyfile(disk, out)
+        print(f"\nReady to send: {out}\nStart the server:  {ADTPRO}/adtpro.sh serial\n"
+              f"On the Apple:      R, then {out.name}   (see README.md, 'Write it to a real floppy')")
+
+
+def cmd_mame(o):
+    disk = make_disk(o)
+    return subprocess.call(["mame", "apple2ee" if o.cpu == "65c02" else "apple2e", "-rompath", str(HERE / "roms"),
+                            "-cfg_directory", str(BUILD / "mame"), "-nvram_directory", str(BUILD / "mame"),
+                            "-sl1", "ssc", "-sl4", "", "-window", "-skip_gameinfo", "-flop1", str(disk), *o.mame_args])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, text, run=False):
+        q = sub.add_parser(name, help=text, description=text)
+        q.set_defaults(fn=fn)
+        if name != "test":
+            q.add_argument("source", help="ca65 or Merlin source, or a .bin file")
+            q.add_argument("--org", type=lambda s: int(s.replace("$", "0x"), 0), help="load address, e.g. 0x6000")
+            q.add_argument("--cpu", choices=["6502", "65c02"], default="6502", help="65c02 = Enhanced IIe")
+        if run:
+            q.add_argument("--rom", choices=["auto", "real", "builtin"], default="auto")
+            q.add_argument("--keys", help="keys to type, e.g. 'HELLO{RETURN}' or '{^C}'")
+            q.add_argument("--breakpoint", "-b", action="append", metavar="LABEL", help="stop at a label or $address")
+        return q
+
+    q = add("run", cmd_run, "assemble, run without a window, and print the screen", True)
+    q.add_argument("--seconds", type=float, default=10, help="emulated time limit (default 10)")
+    q.add_argument("--png", help="save a screenshot")
+    q.add_argument("--trace", type=int, metavar="N", help="show the last N instructions")
+    q = add("window", cmd_window, "run in a window that reloads whenever the source is saved", True)
+    q.add_argument("--frames", type=int, help=argparse.SUPPRESS)
+    q = add("test", cmd_test, "run the tests")
+    q.add_argument("files", nargs="*")
+    q.add_argument("-v", dest="verbose", action="count", default=0)
+    q = add("disk", cmd_disk, "build a bootable ProDOS disk image")
+    q.add_argument("--adt", action="store_true", help="also copy it to ADTPro's disks folder")
+    q.add_argument("--no-autorun", action="store_true", help="do not start the program at boot")
+    q = add("mame", cmd_mame, "boot the disk image in MAME")
+    q.set_defaults(no_autorun=False)
+    q.add_argument("mame_args", nargs=argparse.REMAINDER, help="extra MAME options")
+    o = p.parse_args()
+    try:
+        return o.fn(o)
+    except A2Error as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+# Apple's copyrighted ROMs and system software: keep local
+roms/
+disks/
+build/
+__pycache__/
+*.png
